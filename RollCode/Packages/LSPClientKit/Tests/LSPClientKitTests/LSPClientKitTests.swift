@@ -111,6 +111,21 @@ struct LSPClientKitTests {
         #expect(swiftServer?.languageId == "swift")
     }
 
+    @Test("Semantic tokens normalize Unicode positions and reject malformed data")
+    func semanticTokenUnicodeAndInvalidData() {
+        for (encoding, start, length) in [("utf-8", 7, 3), ("utf-32", 2, 1), ("utf-16", 3, 1)] {
+            let tokens = LSPClient.parseSemanticTokens(
+                from: ["result": ["data": [0, start, length, 0, 0]]],
+                tokenTypes: ["variable"], text: "😀名値", positionEncoding: encoding)
+            #expect(tokens == [LSPSemanticToken(line: 0, character: 3, length: 1, type: "variable")])
+        }
+        for data in [[0, -1, 1, 0, 0], [0, 0, -1, 0, 0], [0, 0, 1, 0],
+                     [0, 99, 1, 0, 0], [0, 0, 1, 99, 0], [0, Int.max, 1, 0, 0]] {
+            #expect(LSPClient.parseSemanticTokens(from: ["result": ["data": data]],
+                        tokenTypes: ["variable"], text: "abc").isEmpty)
+        }
+    }
+
     // LSP 3.16+ 相対デルタ整数ストリームからセマンティックトークンを正しくデコードできるかを検証
     @Test("LSPClient parses relative semantic tokens correctly")
     func parsesSemanticTokens() {

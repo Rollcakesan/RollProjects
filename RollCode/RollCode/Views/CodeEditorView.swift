@@ -74,6 +74,7 @@ struct CodeEditorView: NSViewRepresentable {
         context.coordinator.textView = textView
         context.coordinator.ruler = ruler
         context.coordinator.applyHighlighting(language: language)
+        context.coordinator.scheduleSemanticHighlighting()
         return scrollView
     }
 
@@ -113,6 +114,10 @@ struct CodeEditorView: NSViewRepresentable {
         context.coordinator.ruler?.needsDisplay = true
     }
 
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.cancelSemanticHighlighting()
+    }
+
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: CodeEditorView
@@ -124,6 +129,22 @@ struct CodeEditorView: NSViewRepresentable {
         private var lastNavigationRequestID: UUID?
         private var completionDebounceTask: Task<Void, Never>?
         private var semanticTokensTask: Task<Void, Never>?
+        struct SemanticSnapshot: Equatable {
+            let url: URL?
+            let workspaceURL: URL?
+            let language: CodeLanguage
+            let text: String
+        }
+        private var semanticSnapshot: SemanticSnapshot?
+        private var cachedSemanticTokens: [LSPSemanticToken] = []
+        private var requestedSnapshot: SemanticSnapshot?
+        var semanticTokenProvider: (CodeLanguage, URL, String, URL?) async -> [LSPSemanticToken] = {
+            await LSPManager.shared.requestSemanticTokens(for: $0, url: $1, text: $2, workspaceURL: $3)
+        }
+        private var currentSemanticSnapshot: SemanticSnapshot {
+            SemanticSnapshot(url: parent.documentURL, workspaceURL: parent.workspaceURL,
+                             language: parent.language, text: textView?.string ?? parent.text)
+        }
         let suggestionController = SuggestionOverlayController()
 
         init(parent: CodeEditorView) {
@@ -349,6 +370,10 @@ struct CodeEditorView: NSViewRepresentable {
                 }
             }
 
+            if semanticSnapshot == currentSemanticSnapshot {
+                applySemanticTokens(cachedSemanticTokens)
+            }
+
             for errorLine in parent.errorLines {
                 if let range = lineRange(forLine: errorLine, in: textStorage.string as NSString) {
                     textStorage.addAttribute(.backgroundColor, value: NSColor.systemRed.withAlphaComponent(0.18), range: range)
@@ -371,22 +396,44 @@ struct CodeEditorView: NSViewRepresentable {
             return (targetLine == 1 && string.length == 0) ? NSRange(location: 0, length: 0) : nil
         }
 
-        func scheduleSemanticHighlighting() {
-            guard let url = parent.documentURL else { return }
+        func cancelSemanticHighlighting() {
             semanticTokensTask?.cancel()
+            semanticTokensTask = nil
+            requestedSnapshot = nil
+        }
 
+        func scheduleSemanticHighlighting() {
+            let snapshot = currentSemanticSnapshot
+            guard snapshot != requestedSnapshot else { return }
+            cancelSemanticHighlighting()
+            guard snapshot != semanticSnapshot, let url = snapshot.url else { return }
+            requestedSnapshot = snapshot
+            let provider = semanticTokenProvider
             semanticTokensTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
-                guard !Task.isCancelled, let self, let textView = self.textView else { return }
-                let currentText = textView.string
-                let tokens = await LSPManager.shared.requestSemanticTokens(
-                    for: self.parent.language,
-                    url: url,
-                    text: currentText,
-                    workspaceURL: self.parent.workspaceURL
-                )
-                guard !Task.isCancelled, !tokens.isEmpty, textView.string == currentText else { return }
-                self.applySemanticTokens(tokens)
+                guard !Task.isCancelled else { return }
+                // A server may still be preparing this document. Empty results also
+                // represent timeouts in the current client API, so never cache them.
+                for attempt in 0..<3 {
+                    let tokens = await provider(snapshot.language, url, snapshot.text, snapshot.workspaceURL)
+                    guard !Task.isCancelled, let self,
+                          self.currentSemanticSnapshot == snapshot else { return }
+                    if !tokens.isEmpty {
+                        self.semanticSnapshot = snapshot
+                        self.cachedSemanticTokens = tokens
+                        self.requestedSnapshot = nil
+                        self.semanticTokensTask = nil
+                        self.applyHighlighting(language: snapshot.language)
+                        return
+                    }
+                    if attempt < 2 {
+                        try? await Task.sleep(for: .seconds(attempt + 1))
+                        guard !Task.isCancelled else { return }
+                    }
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.requestedSnapshot = nil
+                self.semanticTokensTask = nil
             }
         }
 
@@ -397,24 +444,26 @@ struct CodeEditorView: NSViewRepresentable {
             var lineStartOffset = 0
             let totalLength = nsText.length
 
-            isApplyingAttributes = true
-            textStorage.beginEditing()
-
+            // Called inside applyHighlighting's attribute transaction.
             for token in tokens {
+                guard token.line >= 0, token.character >= 0, token.length > 0 else { continue }
                 while lineIndex < token.line && lineStartOffset < totalLength {
                     let range = nsText.lineRange(for: NSRange(location: lineStartOffset, length: 0))
                     lineStartOffset = NSMaxRange(range)
                     lineIndex += 1
                 }
                 guard lineIndex == token.line else { continue }
+                guard lineStartOffset < totalLength else { continue }
+                var contentsEnd = 0
+                nsText.getLineStart(nil, end: nil, contentsEnd: &contentsEnd,
+                                    for: NSRange(location: lineStartOffset, length: 0))
+                guard token.character <= contentsEnd - lineStartOffset,
+                      token.length <= contentsEnd - lineStartOffset - token.character else { continue }
                 let tokenLocation = lineStartOffset + token.character
-                guard tokenLocation + token.length <= totalLength,
+                guard tokenLocation <= totalLength,
                       let color = EditorPalette.color(forTokenType: token.type) else { continue }
                 textStorage.addAttribute(.foregroundColor, value: color, range: NSRange(location: tokenLocation, length: token.length))
             }
-
-            textStorage.endEditing()
-            isApplyingAttributes = false
         }
     }
 }
@@ -434,7 +483,7 @@ private enum EditorPalette {
     }
     static func color(forTokenType type: String) -> NSColor? {
         switch type {
-        case "type", "class", "struct", "interface", "enum", "typeParameter":
+        case "type", "class", "struct", "interface", "enum", "typeParameter", "namespace":
             return NSColor(red: 0.31, green: 0.79, blue: 0.69, alpha: 1) // Mint / Teal
         case "function", "method":
             return NSColor(red: 0.31, green: 0.76, blue: 1.0, alpha: 1)  // Light Blue
@@ -442,6 +491,14 @@ private enum EditorPalette {
             return NSColor(red: 0.61, green: 0.86, blue: 1.0, alpha: 1)  // Light Cyan
         case "keyword", "modifier":
             return NSColor(red: 0.77, green: 0.53, blue: 0.75, alpha: 1) // Purple
+        case "string", "regexp":
+            return NSColor(red: 0.72, green: 0.86, blue: 0.56, alpha: 1)
+        case "number":
+            return NSColor(red: 0.92, green: 0.68, blue: 0.43, alpha: 1)
+        case "comment":
+            return NSColor(red: 0.43, green: 0.48, blue: 0.52, alpha: 1)
+        case "operator", "event", "label":
+            return foreground
         case "macro", "decorator":
             return NSColor(red: 0.86, green: 0.86, blue: 0.67, alpha: 1) // Gold
         default:

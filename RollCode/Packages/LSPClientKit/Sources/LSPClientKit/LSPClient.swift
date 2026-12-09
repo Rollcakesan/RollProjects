@@ -26,7 +26,12 @@ public final class LSPClient {
     private var initContinuations: [CheckedContinuation<Bool, Never>] = []
     private var pendingCompletions: [Int: PendingCompletion] = [:]
     private var pendingFormatting: [Int: PendingFormatting] = [:]
-    private var pendingSemanticTokens: [Int: CheckedContinuation<[LSPSemanticToken], Never>] = [:]
+    private struct PendingSemanticTokens {
+        let text: String
+        let continuation: CheckedContinuation<[LSPSemanticToken], Never>
+    }
+    private var pendingSemanticTokens: [Int: PendingSemanticTokens] = [:]
+    private var supportsSemanticTokens = false
     private var semanticTokenTypes: [String] = []
     private var semanticTokenModifiers: [String] = []
     private var openDocumentVersions: [URL: Int] = [:]
@@ -128,7 +133,15 @@ public final class LSPClient {
                     "semanticTokens": [
                         "dynamicRegistration": false,
                         "requests": ["full": true],
-                        "formats": ["relative"]
+                        "formats": ["relative"],
+                        "tokenTypes": ["namespace", "type", "class", "enum", "interface", "struct",
+                                       "typeParameter", "parameter", "variable", "property", "enumMember",
+                                       "event", "function", "method", "macro", "keyword", "modifier",
+                                       "comment", "string", "number", "regexp", "operator", "decorator"],
+                        "tokenModifiers": ["declaration", "definition", "readonly", "static", "deprecated",
+                                           "abstract", "async", "modification", "documentation", "defaultLibrary"],
+                        "multilineTokenSupport": false,
+                        "overlappingTokenSupport": false
                     ]
                 ]
             ]
@@ -214,19 +227,19 @@ public final class LSPClient {
     }
 
     public func requestSemanticTokens(url: URL, text: String, languageId: String) async -> [LSPSemanticToken] {
-        guard await ensureInitialized() else { return [] }
+        guard await ensureInitialized(), supportsSemanticTokens else { return [] }
         syncDocument(url: url, text: text, languageId: languageId)
         let requestID = nextRequestID()
         let params: [String: Any] = [
             "textDocument": ["uri": url.standardizedFileURL.absoluteString]
         ]
         return await withCheckedContinuation { continuation in
-            pendingSemanticTokens[requestID] = continuation
+            pendingSemanticTokens[requestID] = PendingSemanticTokens(text: text, continuation: continuation)
             send(method: "textDocument/semanticTokens/full", id: requestID, params: params)
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard let self, let pending = self.pendingSemanticTokens.removeValue(forKey: requestID) else { return }
-                pending.resume(returning: [])
+                pending.continuation.resume(returning: [])
             }
         }
     }
@@ -253,8 +266,8 @@ public final class LSPClient {
             pending.continuation.resume(returning: nil)
         }
         pendingFormatting.removeAll()
-        for (_, continuation) in pendingSemanticTokens {
-            continuation.resume(returning: [])
+        for (_, pending) in pendingSemanticTokens {
+            pending.continuation.resume(returning: [])
         }
         pendingSemanticTokens.removeAll()
 
@@ -317,6 +330,7 @@ public final class LSPClient {
                 }
                 if let provider = capabilities["semanticTokensProvider"] as? [String: Any],
                    let legend = provider["legend"] as? [String: Any] {
+                    supportsSemanticTokens = (provider["full"] as? Bool == true) || provider["full"] is [String: Any]
                     if let types = legend["tokenTypes"] as? [String] {
                         semanticTokenTypes = types
                     }
@@ -354,11 +368,11 @@ public final class LSPClient {
             return
         }
 
-        if let continuation = pendingSemanticTokens.removeValue(forKey: id) {
+        if let pending = pendingSemanticTokens.removeValue(forKey: id) {
             let tokens = message["error"] == nil
-                ? Self.parseSemanticTokens(from: message, tokenTypes: semanticTokenTypes, tokenModifiers: semanticTokenModifiers)
+                ? Self.parseSemanticTokens(from: message, tokenTypes: semanticTokenTypes, tokenModifiers: semanticTokenModifiers, text: pending.text, positionEncoding: positionEncoding)
                 : []
-            continuation.resume(returning: tokens)
+            pending.continuation.resume(returning: tokens)
             return
         }
     }
@@ -535,13 +549,19 @@ public final class LSPClient {
     nonisolated public static func parseSemanticTokens(
         from message: [String: Any],
         tokenTypes: [String],
-        tokenModifiers: [String] = []
+        tokenModifiers: [String] = [],
+        text: String? = nil,
+        positionEncoding: String = "utf-16"
     ) -> [LSPSemanticToken] {
         guard let result = message["result"] as? [String: Any],
-              let data = result["data"] as? [Int] else { return [] }
+              let data = result["data"] as? [Int], data.count.isMultiple(of: 5) else { return [] }
         var tokens: [LSPSemanticToken] = []
         var currentLine = 0
         var currentCharacter = 0
+        let nsText = text.map { $0 as NSString }
+        var textLine = 0
+        var textOffset = 0
+        var cachedLine: String?
         var i = 0
         while i + 4 < data.count {
             let deltaLine = data[i]
@@ -550,6 +570,9 @@ public final class LSPClient {
             let tokenTypeIndex = data[i + 3]
             let tokenModifierBits = data[i + 4]
 
+            guard deltaLine >= 0, deltaStartChar >= 0, length > 0, tokenModifierBits >= 0,
+                  deltaLine <= Int.max - currentLine,
+                  deltaLine > 0 || deltaStartChar <= Int.max - currentCharacter else { return [] }
             if deltaLine > 0 {
                 currentLine += deltaLine
                 currentCharacter = deltaStartChar
@@ -557,20 +580,51 @@ public final class LSPClient {
                 currentCharacter += deltaStartChar
             }
 
-            let typeName = (tokenTypeIndex >= 0 && tokenTypeIndex < tokenTypes.count) ? tokenTypes[tokenTypeIndex] : ""
+            i += 5
+            guard tokenTypes.indices.contains(tokenTypeIndex), length <= Int.max - currentCharacter else { continue }
+            let typeName = tokenTypes[tokenTypeIndex]
+            var character = currentCharacter
+            var tokenLength = length
+            if let nsText {
+                while textLine < currentLine, textOffset < nsText.length {
+                    textOffset = NSMaxRange(nsText.lineRange(for: NSRange(location: textOffset, length: 0)))
+                    textLine += 1
+                    cachedLine = nil
+                }
+                guard textLine == currentLine, textOffset < nsText.length else { continue }
+                if cachedLine == nil {
+                    var contentsEnd = 0
+                    nsText.getLineStart(nil, end: nil, contentsEnd: &contentsEnd,
+                                        for: NSRange(location: textOffset, length: 0))
+                    cachedLine = nsText.substring(with: NSRange(location: textOffset, length: contentsEnd - textOffset))
+                }
+                guard let line = cachedLine else { continue }
+                let unitCount: Int
+                switch positionEncoding.lowercased() {
+                case "utf-8": unitCount = line.utf8.count
+                case "utf-32": unitCount = line.unicodeScalars.count
+                default: unitCount = line.utf16.count
+                }
+                guard currentCharacter <= unitCount, length <= unitCount - currentCharacter else { continue }
+                let encoding: PositionUnitEncoding? = positionEncoding.lowercased() == "utf-8" ? .utf8
+                    : positionEncoding.lowercased() == "utf-32" ? .utf32 : nil
+                if let encoding {
+                    character = utf16Count(in: line, codeUnitLimit: currentCharacter, encoding: encoding)
+                    tokenLength = utf16Count(in: line, codeUnitLimit: currentCharacter + length, encoding: encoding) - character
+                }
+            }
             var activeModifiers: [String] = []
-            for (bit, modifier) in tokenModifiers.enumerated() where (tokenModifierBits & (1 << bit)) != 0 {
+            for (bit, modifier) in tokenModifiers.prefix(Int.bitWidth - 1).enumerated() where (tokenModifierBits & (1 << bit)) != 0 {
                 activeModifiers.append(modifier)
             }
 
             tokens.append(LSPSemanticToken(
                 line: currentLine,
-                character: currentCharacter,
-                length: length,
+                character: character,
+                length: tokenLength,
                 type: typeName,
                 modifiers: activeModifiers
             ))
-            i += 5
         }
         return tokens
     }

@@ -1,4 +1,6 @@
 import Foundation
+import AppKit
+import SwiftUI
 import Testing
 #if canImport(GitBridgeKit)
 import GitBridgeKit
@@ -10,8 +12,90 @@ import AIAgentKit
 
 @Suite("RollCode Test Suite")
 struct RollCodeTests {
+    @Test("セマンティックハイライトは再描画後も維持され、ドキュメント変更で無効化される")
+    @MainActor
+    func semanticHighlightingCache() async throws {
+        let editor = CodeEditorView(text: .constant("hello 123"), language: .swift,
+                                    navigationRequest: nil, documentURL: URL(fileURLWithPath: "/tmp/a.swift"),
+                                    tabWidth: 4, fontSize: 14)
+        let coordinator = editor.makeCoordinator()
+        let view = NSTextView()
+        view.string = "hello 123"
+        coordinator.textView = view
+        var requests = 0
+        coordinator.semanticTokenProvider = { _, _, _, _ in
+            requests += 1
+            return [LSPSemanticToken(line: 0, character: 0, length: 5, type: "function"),
+                    LSPSemanticToken(line: 0, character: 8, length: 100, type: "function")]
+        }
+        func color(at offset: Int) -> NSColor? {
+            (view.textStorage?.attribute(.foregroundColor, at: offset, effectiveRange: nil) as? NSColor)?
+                .usingColorSpace(.sRGB)
+        }
+        coordinator.applyHighlighting(language: .swift)
+        let baseline = color(at: 0)
+        let fallbackNumber = color(at: 6)
+        coordinator.scheduleSemanticHighlighting()
+        try await Task.sleep(for: .milliseconds(350))
+        let semantic = color(at: 0)
+        #expect(semantic != baseline)
+        coordinator.applyHighlighting(language: .swift)
+        coordinator.scheduleSemanticHighlighting()
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(requests == 1)
+        #expect(color(at: 0) == semantic)
+        #expect(color(at: 6) == fallbackNumber)
+        coordinator.parent.documentURL = URL(fileURLWithPath: "/tmp/b.swift")
+        coordinator.applyHighlighting(language: .swift)
+        #expect(color(at: 0) == baseline)
+        coordinator.semanticTokenProvider = { _, _, _, _ in
+            try? await Task.sleep(for: .milliseconds(300))
+            return [LSPSemanticToken(line: 0, character: 0, length: 5, type: "function")]
+        }
+        coordinator.scheduleSemanticHighlighting()
+        try await Task.sleep(for: .milliseconds(200))
+        coordinator.parent.documentURL = nil
+        coordinator.scheduleSemanticHighlighting()
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(color(at: 0) == baseline)
+        view.string = "changed"
+        coordinator.applyHighlighting(language: .swift)
+        #expect(color(at: 0) == baseline)
+        coordinator.cancelSemanticHighlighting()
+    }
+
+    @Test("セマンティックハイライトはファイル編集なしで空結果を再試行する")
+    @MainActor
+    func semanticHighlightingRetriesEmptyResult() async throws {
+        let editor = CodeEditorView(text: .constant("hello"), language: .swift,
+                                    navigationRequest: nil, documentURL: URL(fileURLWithPath: "/tmp/retry.swift"),
+                                    tabWidth: 4, fontSize: 14)
+        let coordinator = editor.makeCoordinator()
+        let view = NSTextView()
+        view.string = "hello"
+        coordinator.textView = view
+        var requests = 0
+        coordinator.semanticTokenProvider = { _, _, _, _ in
+            requests += 1
+            return requests == 1 ? [] : [LSPSemanticToken(line: 0, character: 0, length: 5, type: "function")]
+        }
+        coordinator.applyHighlighting(language: .swift)
+        let baseline = (view.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)?
+            .usingColorSpace(.sRGB)
+        coordinator.scheduleSemanticHighlighting()
+        try await Task.sleep(for: .milliseconds(1600))
+        #expect(requests == 2)
+        let result = (view.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)?
+            .usingColorSpace(.sRGB)
+        #expect(result != baseline)
+        coordinator.scheduleSemanticHighlighting()
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(requests == 2)
+        coordinator.cancelSemanticHighlighting()
+    }
+
     // CodexEventParser がスレッド開始、メッセージ、コマンド実行、ファイル変更イベントを正しく読み取るかを検証
-    @Test("CodexEventParser reads thread started, messages, command execution, and file changes")
+    @Test("CodexEventParser はスレッド開始・メッセージ・コマンド実行・ファイル変更を読み取れる")
     func codexEventParserReadsThreadMessagesCommandsAndChanges() throws {
         let thread = try #require(CodexEventParser.parse(
             #"{"type":"thread.started","thread_id":"thread-123"}"#
@@ -47,7 +131,7 @@ struct RollCodeTests {
     }
 
     // CodexEventParser がトークン使用量および失敗イベントを正しく読み取るかを検証
-    @Test("CodexEventParser reads usage tokens and failure events")
+    @Test("CodexEventParser は使用量と失敗イベントを読み取れる")
     func codexEventParserReadsUsageAndFailures() throws {
         let completed = try #require(CodexEventParser.parse(
             #"{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":10,"output_tokens":5}}"#
@@ -61,7 +145,7 @@ struct RollCodeTests {
     }
 
     // CodexEventParser が構造化された JSON ツール呼び出し結果をデコードできるかを検証
-    @Test("CodexEventParser decodes structured JSON tool call results")
+    @Test("CodexEventParser は構造化 JSON のツール実行結果をデコードできる")
     func codexEventParserDecodesStructuredToolResults() throws {
         let event = try #require(CodexEventParser.parse(
             #"{"type":"item.completed","item":{"id":"tool-1","type":"mcp_tool_call","server":"files","tool":"read","result":{"ok":true,"count":2}}}"#
@@ -76,7 +160,7 @@ struct RollCodeTests {
     }
 
     // AgentSession が Codex JSON Lines をストリーミングし状態遷移を追跡できるかを検証
-    @Test("AgentSession streams Codex JSON Lines and tracks state changes")
+    @Test("AgentSession は Codex JSON Lines をストリーミングし状態遷移を追跡できる")
     @MainActor
     func agentSessionStreamsCodexJSONLines() async throws {
         try await withTemporaryDirectory { root in
@@ -110,7 +194,7 @@ struct RollCodeTests {
 
     // ファイル拡張子からのプログラミング言語判定機能を検証
     @Test(
-        "Code language detection from file extension",
+        "ファイル拡張子からプログラミング言語を判定できる",
         arguments: [
             ("/tmp/App.swift", CodeLanguage.swift),
             ("/tmp/view.tsx", CodeLanguage.typescript),
@@ -125,7 +209,7 @@ struct RollCodeTests {
     }
 
     // FileNode.buildTree がディレクトリをファイルより先にソートし除外対象フォルダをスキップするかを検証
-    @Test("FileNode.buildTree sorts directories before files and skips ignored folders")
+    @Test("FileNode.buildTree はディレクトリをファイルより先に並べ、除外フォルダをスキップする")
     func treeSortsDirectoriesBeforeFilesAndSkipsHeavyFolders() throws {
         try withTemporaryDirectory { root in
             try FileManager.default.createDirectory(at: root.appendingPathComponent("Sources"), withIntermediateDirectories: true)
@@ -138,7 +222,7 @@ struct RollCodeTests {
     }
 
     // FileNode.matchingFiles が階層内のファイルを大文字小文字を区別せず検索できるかを検証
-    @Test("FileNode.matchingFiles finds nested files case-insensitively")
+    @Test("FileNode.matchingFiles は階層内のファイルを大文字小文字を区別せず検索できる")
     func treeFindsNestedFilesCaseInsensitively() throws {
         try withTemporaryDirectory { root in
             let sources = root.appendingPathComponent("Sources")
@@ -151,7 +235,7 @@ struct RollCodeTests {
     }
 
     // QuickOpenMatcher がより一致度の高いあいまいマッチ候補を上位にランク付けするかを検証
-    @Test("QuickOpenMatcher ranks tighter fuzzy matches higher")
+    @Test("QuickOpenMatcher はより一致度の高いあいまい一致を上位にランク付けする")
     func quickOpenMatcherSupportsFuzzyPathsAndRanksTighterMatchesHigher() {
         let tight = QuickOpenMatcher.score(query: "wsm", candidate: "WorkspaceModel.swift")
         let loose = QuickOpenMatcher.score(query: "wsm", candidate: "Views/WorkspaceMenu.swift")
@@ -163,7 +247,7 @@ struct RollCodeTests {
     }
 
     // EditorSmartEditing が括弧などのペアを自動補完し選択範囲を囲めるかを検証
-    @Test("EditorSmartEditing auto-closes pairs and wraps selected ranges")
+    @Test("EditorSmartEditing は括弧のペアを自動補完し選択範囲を囲める")
     func smartEditingPairsAndWrapsCharacters() throws {
         let emptyPair = try #require(EditorSmartEditing.edit(for: "(", in: "", range: NSRange(location: 0, length: 0)))
         #expect(emptyPair.replacement == "()")
@@ -179,7 +263,7 @@ struct RollCodeTests {
     }
 
     // EditorSmartEditing が改行時の自動インデントおよび空ブロック展開を正しく処理するかを検証
-    @Test("EditorSmartEditing automatically indents new lines and expands empty blocks")
+    @Test("EditorSmartEditing は改行時の自動インデントと空ブロック展開を処理できる")
     func smartEditingIndentsNewLinesAndExpandsEmptyBlocks() throws {
         let indented = try #require(EditorSmartEditing.edit(
             for: "\n",
@@ -207,7 +291,7 @@ struct RollCodeTests {
     }
 
     // 閉じ波括弧の自動アンインデント、Tab/Shift+Tabによる複数行インデント/アンインデント、ソフトバックスペースを検証
-    @Test("EditorSmartEditing auto-dedents closing brace and performs line indent/dedent and soft backspace")
+    @Test("EditorSmartEditing は閉じ波括弧の自動アンインデントと複数行インデント・バックスペースを処理できる")
     func editorSmartEditingIndentFeatures() throws {
         // 1. Auto-dedent on '}'
         let dedentBrace = try #require(EditorSmartEditing.edit(
@@ -241,7 +325,7 @@ struct RollCodeTests {
     }
 
     // WorkspaceSearch が行単位での大文字小文字を区別しない一致検索と文字列置換を実行できるかを検証
-    @Test("WorkspaceSearch finds case-insensitive matches by line and replaces literal text")
+    @Test("WorkspaceSearch は行単位で大文字小文字を区別せず一致検索し、文字列を置換できる")
     func workspaceSearchFindsAndReplacesLiteralText() throws {
         let root = URL(fileURLWithPath: "/tmp/project", isDirectory: true)
         let first = WorkspaceSearchFile(
@@ -269,7 +353,7 @@ struct RollCodeTests {
     }
 
     // GitBridgeService が追跡対象 (tracked) および未追跡 (untracked) の変更差分を正しく取得できるかを検証
-    @Test("GitBridgeService returns tracked and untracked changes")
+    @Test("GitBridgeService は追跡ファイルと未追跡ファイルの変更差分を返す")
     func gitDiffServiceReturnsWorkingTreeChanges() throws {
         try withTemporaryDirectory { root in
             try runGit(["init", "--quiet"], in: root)
@@ -292,7 +376,7 @@ struct RollCodeTests {
     }
 
     // 初回コミット前（HEAD 未作成状態）でもステージングされたファイルを表示できるかを検証
-    @Test("GitBridgeService shows staged files before the first commit")
+    @Test("GitBridgeService は初回コミット前でもステージング済みファイルを表示できる")
     func gitDiffServiceSupportsRepositoryWithoutHead() throws {
         try withTemporaryDirectory { root in
             try runGit(["init", "--quiet"], in: root)
@@ -307,7 +391,7 @@ struct RollCodeTests {
     }
 
     // WorkspaceModel がテキストファイルを開き、編集し、保存できるかを検証
-    @Test("WorkspaceModel opens, modifies, and saves text files")
+    @Test("WorkspaceModel はテキストファイルを開いて編集し保存できる")
     @MainActor
     func workspaceOpensAndSavesTextFile() throws {
         try withTemporaryDirectory { root in
@@ -325,7 +409,7 @@ struct RollCodeTests {
     }
 
     // 外部プロセスによってディスク上で変更された未編集ファイルを自動再読込するかを検証
-    @Test("WorkspaceModel reloads clean files changed externally on disk")
+    @Test("WorkspaceModel は外部変更を受けた未編集ファイルを自動再読込する")
     @MainActor
     func workspaceReloadsCleanFileChangedOnDisk() throws {
         try withTemporaryDirectory { root in
@@ -347,7 +431,7 @@ struct RollCodeTests {
     }
 
     // 開いているファイルの名前変更時にドキュメント URL が型付きスローとともに更新されるかを検証
-    @Test("WorkspaceModel renames open file and updates document URL with Typed Throws")
+    @Test("WorkspaceModel は開いているファイル名を変更しドキュメント URL を更新する")
     @MainActor
     func workspaceRenamesOpenFileAndUpdatesDocumentURL() throws {
         try withTemporaryDirectory { root in
@@ -366,7 +450,7 @@ struct RollCodeTests {
     }
 
     // TerminalSession がワークスペース内でコマンドを実行し標準出力を受信できるかを検証
-    @Test("TerminalSession executes command and delivers output in workspace")
+    @Test("TerminalSession はワークスペース内でコマンドを実行し出力を受信できる")
     @MainActor
     func terminalExecutesCommandInWorkspace() async throws {
         try await withTemporaryDirectory { directory in
@@ -384,7 +468,7 @@ struct RollCodeTests {
     }
 
     // TerminalSession のコマンド履歴の前進・後退ナビゲーションを検証
-    @Test("TerminalSession command history moves backward and forward")
+    @Test("TerminalSession はコマンド履歴を前後に移動できる")
     @MainActor
     func terminalCommandHistoryMovesBackwardAndForward() {
         let terminal = TerminalSession()
@@ -398,7 +482,7 @@ struct RollCodeTests {
     }
 
     // 最後に開いていたワークスペースフォルダが UserDefaults に保存され復元されるかを検証
-    @Test("WorkspaceModel persists and restores last opened folder")
+    @Test("WorkspaceModel は最後に開いたワークスペースを保存して復元できる")
     @MainActor
     func workspacePersistsAndRestoresLastFolder() throws {
         let suiteName = "RollCodeTests.\(UUID().uuidString)"
